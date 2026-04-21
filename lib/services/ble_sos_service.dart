@@ -381,9 +381,29 @@ class BleSosService {
   // Initialization
   // =========================================================================
 
+  /// Check if BLE advertising is supported on this device
+  Future<bool> isAdvertisingSupported() async {
+    try {
+      return await _blePeripheral.isSupported;
+    } catch (e) {
+      debugPrint('Error checking BLE peripheral support: $e');
+      return false;
+    }
+  }
+
   /// Initialize the SOS service
   Future<void> init() async {
     await _ensureDeviceId();
+
+    // Check if device supports BLE advertising
+    final canAdvertise = await isAdvertisingSupported();
+    if (!canAdvertise) {
+      _alertController.add(
+        'This device does not support BLE advertising. SOS broadcast will not work, but you can still receive SOS from others.',
+      );
+      debugPrint('WARNING: BLE advertising not supported on this device');
+    }
+
     if (!_permissionsGranted) {
       await _requestPermissions();
     }
@@ -546,24 +566,61 @@ class BleSosService {
   // Packet Broadcasting
   // =========================================================================
 
+  /// Broadcast with retry logic for error 18 (ADVERTISE_FAILED_INTERNAL_ERROR)
   Future<void> _broadcastPacket(SosPacket packet, {bool silent = false}) async {
+    const maxRetries = 3;
+    int retryCount = 0;
+
+    while (retryCount < maxRetries) {
+      final success = await _attemptBroadcast(
+        packet,
+        silent: silent || retryCount > 0,
+      );
+      if (success) return;
+
+      retryCount++;
+      if (retryCount < maxRetries) {
+        // Exponential backoff: 300ms, 600ms, 1200ms
+        final delay = 300 * (1 << (retryCount - 1));
+        debugPrint('SOS broadcast retry $retryCount/$maxRetries in ${delay}ms');
+        await Future.delayed(Duration(milliseconds: delay));
+      }
+    }
+
+    if (!silent) {
+      _alertController.add(
+        'Failed to broadcast SOS after $maxRetries attempts',
+      );
+    }
+  }
+
+  /// Single attempt to broadcast a packet
+  Future<bool> _attemptBroadcast(
+    SosPacket packet, {
+    bool silent = false,
+  }) async {
     if (_advertisingBusy) {
       if (!silent) debugPrint('BLE advertising busy, skipping');
-      return;
+      return false;
     }
 
     _advertisingBusy = true;
 
     try {
+      // Force stop and verify before starting (fixes error 18 on some devices)
       if (_isAdvertising) {
         try {
           await _blePeripheral.stop();
-          await Future.delayed(const Duration(milliseconds: 200));
+          // Longer delay for problematic devices
+          await Future.delayed(const Duration(milliseconds: 300));
         } catch (e) {
           debugPrint('Error stopping peripheral: $e');
         }
         _isAdvertising = false;
       }
+
+      // Additional safety delay before starting new advertisement
+      await Future.delayed(const Duration(milliseconds: 100));
 
       final advertiseData = AdvertiseData(
         includeDeviceName: false,
@@ -586,12 +643,23 @@ class BleSosService {
         }
         _advertisingBusy = false;
       });
+
+      return true;
     } catch (e) {
       _advertisingBusy = false;
       _isAdvertising = false;
+
+      // Check for error code 18 specifically
+      final errorStr = e.toString();
+      if (errorStr.contains('18')) {
+        debugPrint('BLE Error 18 (internal error) - will retry');
+        return false; // Allow retry
+      }
+
       if (!silent) {
         _alertController.add('Failed to broadcast SOS: $e');
       }
+      return false;
     }
   }
 

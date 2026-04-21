@@ -58,7 +58,10 @@ class _PrivateChatPageState extends State<PrivateChatPage> {
   }
 
   void _markAsRead() {
-    _friendService.markAsRead(_friend.id);
+    // Defer to next frame to avoid triggering setState during build
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _friendService.markAsRead(_friend.id);
+    });
   }
 
   void _setupListeners() {
@@ -101,22 +104,7 @@ class _PrivateChatPageState extends State<PrivateChatPage> {
     _focusNode.requestFocus();
 
     try {
-      // Create message
-      final message = DirectMessage(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
-        senderId: _friendService.myFriendCode!,
-        receiverId: _friend.id,
-        content: text,
-        timestamp: DateTime.now(),
-        isMe: true,
-      );
-
-      // Save locally
-      await _friendService.addSentMessage(message);
-
-      // Send via mesh (with target)
-      await _meshService.sendDirectMessage(text, targetFriendCode: _friend.id);
-
+      await _friendService.sendMessageToFriend(_friend.id, text);
       HapticFeedback.lightImpact();
     } catch (e) {
       ScaffoldMessenger.of(
@@ -205,14 +193,17 @@ class _PrivateChatPageState extends State<PrivateChatPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  _friend.nickname,
-                  style: const TextStyle(
-                    color: textDark,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+                // Show full nickname via horizontal scroll to avoid truncation
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Text(
+                    _friend.nickname,
+                    style: const TextStyle(
+                      color: textDark,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                  overflow: TextOverflow.ellipsis,
                 ),
                 Text(
                   _friend.isOnline

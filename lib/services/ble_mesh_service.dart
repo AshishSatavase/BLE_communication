@@ -46,8 +46,8 @@ const int MIN_ANNOUNCE_INTERVAL_MS = 4000;
 /// Maximum announcement interval
 const int MAX_ANNOUNCE_INTERVAL_MS = 7000;
 
-/// Broadcast duration in milliseconds
-const int BROADCAST_DURATION_MS = 1500;
+/// Broadcast duration in milliseconds (shorter window reduces contention)
+const int BROADCAST_DURATION_MS = 1200;
 
 /// Number of times to retry friend requests
 const int FRIEND_REQUEST_RETRY_COUNT = 5;
@@ -60,6 +60,11 @@ const int FRIEND_REQUEST_RETRY_DELAY_MS = 3000;
 /// Header = 18 bytes, manufacturer data overhead = ~4 bytes
 /// Available for payload: 31 - 18 - 4 = ~9 bytes
 const int MAX_MESSAGE_LENGTH = 9;
+
+/// Payload bytes reserved for fragmentation header (segment index + total)
+const int SEGMENT_HEADER_LENGTH = 2; // 1 byte index, 1 byte total
+/// Expiry for incomplete reassembly buffers
+const Duration REASSEMBLY_EXPIRY = Duration(minutes: 2);
 
 // ============================================================================
 // Enums
@@ -252,6 +257,17 @@ class RawPacketDebug {
 }
 
 // ============================================================================
+// Queue Model
+// ============================================================================
+
+/// Simple queued packet wrapper used by the send queue
+class _QueuedPacket {
+  final Uint8List packet;
+  final Completer<bool> completer = Completer<bool>();
+  _QueuedPacket(this.packet);
+}
+
+// ============================================================================
 // BLE Mesh Service - Core Service
 // ============================================================================
 
@@ -316,12 +332,7 @@ class BleMeshService extends ChangeNotifier {
   // Protocol Enhancement: Anti-Ping-Pong & Collision Prevention
   // ---------------------------------------------------------------------------
 
-  /// Sequence number for outgoing packets (increments each transmission)
-  int _sequenceNumber = 0;
-
-  /// Last seen sequence number per sender (senderIdHash -> seqNum)
-  /// Used to detect and ignore old/duplicate packets from same sender
-  final Map<int, int> _lastSeenSequence = {};
+  /// Reserved for future protocol sequencing (unused)
 
   /// Last announcement time per sender (senderIdHash -> timestamp)
   /// Used to suppress rapid announcements from same peer (cooldown)
@@ -342,6 +353,23 @@ class BleMeshService extends ChangeNotifier {
 
   /// Queue of messages waiting to be relayed
   final List<Uint8List> _relayQueue = [];
+
+  // ---------------------------------------------------------------------------
+  // Outgoing Send Queue (serialize advertising)
+  // ---------------------------------------------------------------------------
+
+  /// Queue of our outgoing packets to advertise
+  final List<_QueuedPacket> _sendQueue = [];
+
+  /// Prevent re-entrant processing of the send queue
+  bool _isProcessingSendQueue = false;
+
+  // ---------------------------------------------------------------------------
+  // Fragmentation & Reassembly
+  // ---------------------------------------------------------------------------
+
+  /// Buffer for reassembling segmented messages (keyed by msgIdHash+sender)
+  final Map<String, _ReassemblyBuffer> _reassemblyBuffers = {};
 
   // -------------------------------------------------------------------------
   // Statistics
@@ -435,8 +463,10 @@ class BleMeshService extends ChangeNotifier {
   /// Request all required permissions for BLE mesh
   Future<void> _requestPermissions() async {
     if (Platform.isAndroid) {
+      // Request Android 12+ Bluetooth runtime permissions; classic Bluetooth
+      // permission is not required for our use case and may log warnings when
+      // omitted from the manifest on newer SDKs.
       final permissions = [
-        Permission.bluetooth,
         Permission.bluetoothScan,
         Permission.bluetoothAdvertise,
         Permission.bluetoothConnect,
@@ -490,6 +520,9 @@ class BleMeshService extends ChangeNotifier {
   // =========================================================================
   // BLE Scanning
   // =========================================================================
+  DateTime? _lastScanStart;
+  int _scanBackoffMs =
+      3000; // start with 3s backoff between restarts, grows on failures
 
   Future<void> _startScanning() async {
     if (_isScanning) return;
@@ -498,6 +531,7 @@ class BleMeshService extends ChangeNotifier {
     try {
       // Start with shorter timeout for more responsive restarts
       // This allows scanning to be more continuous
+      _lastScanStart = DateTime.now();
       await FlutterBluePlus.startScan(
         timeout: const Duration(seconds: 10),
         androidScanMode: AndroidScanMode.lowLatency, // Faster discovery
@@ -517,9 +551,11 @@ class BleMeshService extends ChangeNotifier {
         if (!scanning && _isScanning) {
           // Cancel previous restart timer to avoid duplicates
           _scanRestartTimer?.cancel();
-          // Quick restart with small random delay to avoid sync
-          final delay = 500 + _random.nextInt(500);
-          _scanRestartTimer = Timer(Duration(milliseconds: delay), () {
+          // Respect backoff to avoid Android rate limiting (status=6)
+          final base = _scanBackoffMs;
+          final jitter = _random.nextInt(500);
+          final delayMs = base + jitter;
+          _scanRestartTimer = Timer(Duration(milliseconds: delayMs), () {
             if (_isScanning) _restartScanning();
           });
         }
@@ -532,15 +568,30 @@ class BleMeshService extends ChangeNotifier {
 
   Future<void> _restartScanning() async {
     try {
+      // Enforce minimum interval between scan starts
+      final now = DateTime.now();
+      if (_lastScanStart != null) {
+        final sinceLast = now.difference(_lastScanStart!);
+        if (sinceLast.inMilliseconds < _scanBackoffMs) {
+          final waitMs =
+              _scanBackoffMs - sinceLast.inMilliseconds + _random.nextInt(300);
+          await Future.delayed(Duration(milliseconds: waitMs));
+        }
+      }
+
+      _lastScanStart = DateTime.now();
       await FlutterBluePlus.startScan(
         timeout: const Duration(seconds: 10),
         androidScanMode: AndroidScanMode.lowLatency,
       );
+      // Reset backoff on success
+      _scanBackoffMs = 3000;
       debugPrint("Scan restarted successfully");
     } catch (e) {
       debugPrint("Failed to restart scanning: $e");
-      // Try again with delay
-      Future.delayed(const Duration(seconds: 1), () {
+      // Exponential backoff with cap at 30s to respect OS limits
+      _scanBackoffMs = (_scanBackoffMs * 2).clamp(3000, 30000);
+      Future.delayed(Duration(milliseconds: _scanBackoffMs), () {
         if (_isScanning) _restartScanning();
       });
     }
@@ -626,12 +677,16 @@ class BleMeshService extends ChangeNotifier {
       // Parse 2-byte message ID hash
       final msgIdHash = (data[offset] << 8) | data[offset + 1];
       offset += 2;
-      final messageId = 'h:$msgIdHash'; // Use hash as ID
+      // Use composite key of msgIdHash + senderIdHash to reduce collision risk
+      // This greatly lowers false duplicate drops when different senders generate the same 2-byte hash
+      // (we set the full messageId after parsing senderIdHash below)
 
       // Parse 2-byte sender ID hash
       final senderIdHash = (data[offset] << 8) | data[offset + 1];
       offset += 2;
       final senderId = senderIdHash.toRadixString(16).padLeft(4, '0');
+      // Composite message ID for deduplication (hash + sender)
+      final messageId = 'h:$msgIdHash:$senderIdHash';
 
       // Parse payload for debug
       String? payloadPreview;
@@ -649,14 +704,11 @@ class BleMeshService extends ChangeNotifier {
         }
       } catch (_) {}
 
-      // Check for duplicate
-      final isDuplicate = _processedMessageIds.containsKey(messageId);
-
       // Check if from self
       final myIdHash = _hashTo2Bytes(_peerId!);
       final isFromSelf = senderIdHash == myIdHash;
 
-      // Emit raw packet debug info
+      // Emit raw packet debug info (duplicate calculated later after segment parse)
       _rawPacketController.add(
         RawPacketDebug(
           timestamp: DateTime.now(),
@@ -668,14 +720,10 @@ class BleMeshService extends ChangeNotifier {
           senderIdHash: senderIdHash,
           messageIdHash: msgIdHash,
           payload: payloadPreview,
-          isDuplicate: isDuplicate,
+          isDuplicate: false,
           isFromSelf: isFromSelf,
         ),
       );
-
-      // Deduplication check
-      if (isDuplicate) return;
-      _processedMessageIds[messageId] = DateTime.now();
 
       // Skip our own messages (compare hash)
       if (isFromSelf) return;
@@ -759,88 +807,140 @@ class BleMeshService extends ChangeNotifier {
         notifyListeners();
       }
 
-      // Parse payload (text content only, coordinates are in header)
+      // Parse payload and fragmentation header
       final payload = data.sublist(offset);
-      final content = utf8.decode(payload, allowMalformed: true);
+      int segmentIndex = 0;
+      int segmentTotal = 1;
+      Uint8List segmentBytes = Uint8List(0);
+      if (payload.isNotEmpty) {
+        if (payload.length >= SEGMENT_HEADER_LENGTH) {
+          segmentIndex = payload[0];
+          segmentTotal = payload[1];
+          if (segmentTotal <= 0) segmentTotal = 1; // safety
+          segmentBytes = Uint8List.fromList(
+            payload.sublist(SEGMENT_HEADER_LENGTH),
+          );
+        } else {
+          // No header available, treat entire payload as single segment
+          segmentIndex = 0;
+          segmentTotal = 1;
+          segmentBytes = Uint8List.fromList(payload);
+        }
+      }
+
+      // Deduplication check with segment index to avoid dropping other segments of same message
+      final dedupKey = 'h:$msgIdHash:$senderIdHash:$segmentIndex';
+      final isDuplicate = _processedMessageIds.containsKey(dedupKey);
+      if (isDuplicate) return;
+      _processedMessageIds[dedupKey] = DateTime.now();
 
       // Handle based on type
       if (type == MeshMessageType.message || type == MeshMessageType.sos) {
         totalMessagesReceived++;
+        if (segmentTotal <= 1) {
+          // Single-segment message
+          final content = utf8.decode(segmentBytes, allowMalformed: true);
+          final msg = MeshMessage(
+            id: messageId,
+            content: content,
+            senderId: senderId,
+            senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
+            timestamp: timestamp,
+            type: type,
+            isMe: false,
+            hopCount: hopCount,
+            wasRelayed: hopCount > 0,
+            latitude: latitude,
+            longitude: longitude,
+          );
 
-        final msg = MeshMessage(
-          id: messageId,
-          content: content,
-          senderId: senderId,
-          senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
-          timestamp: timestamp,
-          type: type,
-          isMe: false,
-          hopCount: hopCount,
-          wasRelayed: hopCount > 0,
-          latitude: latitude,
-          longitude: longitude,
-        );
+          messages.add(msg);
+          _messageController.add(msg);
+          notifyListeners();
+        } else {
+          // Multi-segment: store and attempt reassembly
+          final key = 'h:$msgIdHash:$senderIdHash';
+          final buf = _reassemblyBuffers.putIfAbsent(
+            key,
+            () => _ReassemblyBuffer(
+              totalSegments: segmentTotal,
+              createdAt: DateTime.now(),
+              timestamp: timestamp,
+              latitude: latitude,
+              longitude: longitude,
+            ),
+          );
+          buf.storeSegment(segmentIndex, segmentBytes);
 
-        messages.add(msg);
-        _messageController.add(msg);
-        notifyListeners();
+          if (buf.isComplete) {
+            final fullBytes = buf.concat();
+            final content = utf8.decode(fullBytes, allowMalformed: true);
+            final msg = MeshMessage(
+              id: '$key',
+              content: content,
+              senderId: senderId,
+              senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
+              timestamp: buf.timestamp,
+              type: type,
+              isMe: false,
+              hopCount: hopCount,
+              wasRelayed: hopCount > 0,
+              latitude: buf.latitude,
+              longitude: buf.longitude,
+            );
 
-        // Relay if TTL > 0
+            messages.add(msg);
+            _messageController.add(msg);
+            notifyListeners();
+            // Cleanup buffer after assembly
+            _reassemblyBuffers.remove(key);
+          }
+        }
+
+        // Relay if TTL > 0 (relay segments as they arrive)
         if (ttl > 0) {
-          _scheduleRelay(data, ttl, messageId);
+          _scheduleRelay(data, ttl, '$dedupKey');
         }
       } else if (type == MeshMessageType.announce) {
-        // Parse announcement: "nickname|friendcode"
-        String nickname = content;
-        String? friendCode;
+        // Announcement may be segmented; reassemble if needed
+        if (segmentTotal <= 1) {
+          // Single-segment announcement: "nickname|friendcode"
+          final content = utf8.decode(segmentBytes, allowMalformed: true);
+          _applyAnnouncementContent(senderId, content);
+        } else {
+          // Multi-segment: store and attempt reassembly
+          final key = 'h:$msgIdHash:$senderIdHash';
+          final buf = _reassemblyBuffers.putIfAbsent(
+            key,
+            () => _ReassemblyBuffer(
+              totalSegments: segmentTotal,
+              createdAt: DateTime.now(),
+              timestamp: timestamp,
+              latitude: latitude,
+              longitude: longitude,
+            ),
+          );
+          buf.storeSegment(segmentIndex, segmentBytes);
 
-        if (content.contains('|')) {
-          final parts = content.split('|');
-          nickname = parts[0];
-          if (parts.length > 1) {
-            friendCode = parts[1];
+          if (buf.isComplete) {
+            final fullBytes = buf.concat();
+            final content = utf8.decode(fullBytes, allowMalformed: true);
+            _applyAnnouncementContent(senderId, content);
+            // Cleanup buffer after assembly
+            _reassemblyBuffers.remove(key);
           }
         }
-
-        // Update peer info
-        final peer = peers[senderId];
-        if (peer != null) {
-          peer.nickname = nickname;
-          if (friendCode != null) {
-            // Store friend code in a field we can use for matching
-            _peerFriendCodes[senderId] = friendCode;
-          }
-        }
-
-        debugPrint(
-          'Discovered peer: $nickname ($friendCode) - ${peers.length} total peers',
-        );
-
-        // Emit peer discovery with friend code info
-        if (friendCode != null) {
-          _friendCodeDiscoveryController.add(MapEntry(senderId, friendCode));
-
-          // If we have a pending friend request to this person, they're now reachable
-          if (hasPendingFriendRequest(friendCode)) {
-            debugPrint(
-              'Friend $friendCode is now reachable, will retry request',
-            );
-          }
-        }
-
-        notifyListeners();
 
         // === PROTOCOL: Smart Announcement Relay ===
         // Only relay announcements if:
         // 1. TTL > 0 (has hops remaining)
         // 2. hopCount > 0 (NOT from a direct neighbor - they broadcast themselves)
         // 3. hopCount < 3 (limit relay depth for announcements)
-        // This prevents the ping-pong effect in 2-device scenarios
         if (ttl > 0 && hopCount > 0 && hopCount < 3) {
           debugPrint(
             'PROTOCOL: Relaying announcement from 0x${senderIdHash.toRadixString(16)} (hop $hopCount)',
           );
-          _scheduleRelay(data, ttl, messageId);
+          _scheduleRelay(data, ttl, '$dedupKey');
         } else if (hopCount == 0) {
           debugPrint(
             'PROTOCOL: NOT relaying announcement from direct neighbor 0x${senderIdHash.toRadixString(16)}',
@@ -880,9 +980,29 @@ class BleMeshService extends ChangeNotifier {
         timestampSecs * 1000,
       );
 
-      // Parse payload
+      // Parse payload and fragmentation header
       final payload = data.sublist(offset);
-      final content = utf8.decode(payload, allowMalformed: true);
+      int segmentIndex = 0;
+      int segmentTotal = 1;
+      Uint8List segmentBytes = Uint8List(0);
+      if (payload.isNotEmpty) {
+        if (payload.length >= SEGMENT_HEADER_LENGTH) {
+          segmentIndex = payload[0];
+          segmentTotal = payload[1];
+          if (segmentTotal <= 0) segmentTotal = 1;
+          segmentBytes = Uint8List.fromList(
+            payload.sublist(SEGMENT_HEADER_LENGTH),
+          );
+        } else {
+          segmentIndex = 0;
+          segmentTotal = 1;
+          segmentBytes = Uint8List.fromList(payload);
+        }
+      }
+      // Dedup segments of direct messages
+      final dedupKey = '$messageId:$segmentIndex';
+      if (_processedMessageIds.containsKey(dedupKey)) return;
+      _processedMessageIds[dedupKey] = DateTime.now();
 
       // Calculate hop count
       final hopCount = DEFAULT_TTL - ttl;
@@ -908,6 +1028,7 @@ class BleMeshService extends ChangeNotifier {
       if (isForMe) {
         if (type == MeshMessageType.friendRequest) {
           // Parse friend request: "nickname|friendCode"
+          final content = utf8.decode(segmentBytes, allowMalformed: true);
           String senderNickname = content;
           String? senderFriendCode;
 
@@ -939,29 +1060,60 @@ class BleMeshService extends ChangeNotifier {
         } else {
           // Regular direct message
           totalMessagesReceived++;
-
-          final msg = MeshMessage(
-            id: messageId,
-            content: content,
-            senderId: senderId,
-            senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
-            timestamp: timestamp,
-            type: MeshMessageType.direct,
-            isMe: false,
-            hopCount: hopCount,
-            wasRelayed: hopCount > 0,
-            targetId: _generateFriendCode(_peerId!),
-          );
-
-          // Add to direct message stream for FriendService to handle
-          _directMessageController.add(msg);
+          if (segmentTotal <= 1) {
+            final content = utf8.decode(segmentBytes, allowMalformed: true);
+            final msg = MeshMessage(
+              id: messageId,
+              content: content,
+              senderId: senderId,
+              senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
+              timestamp: timestamp,
+              type: MeshMessageType.direct,
+              isMe: false,
+              hopCount: hopCount,
+              wasRelayed: hopCount > 0,
+              targetId: _generateFriendCode(_peerId!),
+            );
+            _directMessageController.add(msg);
+          } else {
+            final key = messageId; // already includes hash+sender
+            final buf = _reassemblyBuffers.putIfAbsent(
+              key,
+              () => _ReassemblyBuffer(
+                totalSegments: segmentTotal,
+                createdAt: DateTime.now(),
+                timestamp: timestamp,
+                latitude: null,
+                longitude: null,
+              ),
+            );
+            buf.storeSegment(segmentIndex, segmentBytes);
+            if (buf.isComplete) {
+              final fullBytes = buf.concat();
+              final content = utf8.decode(fullBytes, allowMalformed: true);
+              final msg = MeshMessage(
+                id: key,
+                content: content,
+                senderId: senderId,
+                senderNickname: peers[senderId]?.nickname ?? "Peer-$senderId",
+                timestamp: buf.timestamp,
+                type: MeshMessageType.direct,
+                isMe: false,
+                hopCount: hopCount,
+                wasRelayed: hopCount > 0,
+                targetId: _generateFriendCode(_peerId!),
+              );
+              _directMessageController.add(msg);
+              _reassemblyBuffers.remove(key);
+            }
+          }
         }
         notifyListeners();
       }
 
       // Always relay direct messages and friend requests (even if not for us)
       if (ttl > 0) {
-        _scheduleRelay(data, ttl, messageId);
+        _scheduleRelay(data, ttl, dedupKey);
       }
     } catch (e) {
       debugPrint("Error handling direct packet: $e");
@@ -1016,31 +1168,42 @@ class BleMeshService extends ChangeNotifier {
     double? latitude;
     double? longitude;
     try {
-      Position? position = await Geolocator.getLastKnownPosition();
-      if (position == null) {
-        position = await Geolocator.getCurrentPosition(
+      Position? last = await Geolocator.getLastKnownPosition();
+      Position pos;
+      if (last == null) {
+        pos = await Geolocator.getCurrentPosition(
           desiredAccuracy: LocationAccuracy.low,
         ).timeout(const Duration(seconds: 5));
+      } else {
+        pos = last;
       }
-      if (position != null) {
-        latitude = position.latitude;
-        longitude = position.longitude;
-      }
+      latitude = pos.latitude;
+      longitude = pos.longitude;
     } catch (e) {
       debugPrint("Could not get location: $e");
     }
 
-    // Build packet with binary coordinates (not in text payload)
-    final packet = _buildPacket(
-      type: MeshMessageType.message,
-      content: text,
-      latitude: latitude,
-      longitude: longitude,
-    );
-
-    // Broadcast
-    await _broadcast(packet);
-    totalMessagesSent++;
+    // Decide between single-packet and segmented transmission
+    final textBytes = utf8.encode(text);
+    final maxChunk = MAX_MESSAGE_LENGTH - SEGMENT_HEADER_LENGTH;
+    if (textBytes.length <= maxChunk) {
+      // Single packet: prepend segmentation header (index=0,total=1)
+      final payload = Uint8List.fromList([0, 1, ...textBytes]);
+      final packet = _buildPacketRaw(
+        type: MeshMessageType.message,
+        payload: payload,
+        latitude: latitude,
+        longitude: longitude,
+      );
+      await _broadcast(packet);
+      totalMessagesSent++;
+    } else {
+      await _sendSegmentedMessage(
+        textBytes,
+        latitude: latitude,
+        longitude: longitude,
+      );
+    }
 
     // Add to local messages
     final messageId = const Uuid().v4();
@@ -1073,16 +1236,25 @@ class BleMeshService extends ChangeNotifier {
       return;
     }
 
-    // Build packet with target ID
-    final packet = _buildDirectPacket(
-      type: MeshMessageType.direct,
-      content: text,
-      targetFriendCode: targetFriendCode,
-    );
-
-    // Broadcast (mesh will relay, but only target processes)
-    await _broadcast(packet);
-    totalMessagesSent++;
+    // Segment if needed (direct packets have larger payload)
+    final textBytes = utf8.encode(text);
+    final maxChunk =
+        17 - SEGMENT_HEADER_LENGTH; // direct payload capacity minus header
+    if (textBytes.length <= maxChunk) {
+      final payload = Uint8List.fromList([0, 1, ...textBytes]);
+      final packet = _buildDirectPacketRaw(
+        type: MeshMessageType.direct,
+        payload: payload,
+        targetFriendCode: targetFriendCode,
+      );
+      await _broadcast(packet);
+      totalMessagesSent++;
+    } else {
+      await _sendSegmentedDirectMessage(
+        textBytes,
+        targetFriendCode: targetFriendCode,
+      );
+    }
     notifyListeners();
   }
 
@@ -1113,10 +1285,9 @@ class BleMeshService extends ChangeNotifier {
 
     final timestampSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
-    // More space for text since no lat/lon
+    // More space for text since no lat/lon (legacy path used for friend requests)
     var contentBytes = utf8.encode(content);
     if (contentBytes.length > 17) {
-      // 31 - 14 (header) = 17 bytes for payload
       contentBytes = contentBytes.sublist(0, 17);
     }
 
@@ -1139,7 +1310,45 @@ class BleMeshService extends ChangeNotifier {
 
     // Mark as processed
     _processedMessageIds[messageId] = DateTime.now();
-    _processedMessageIds['h:$msgIdHash'] = DateTime.now();
+    _processedMessageIds['h:$msgIdHash:$senderIdHash:local'] = DateTime.now();
+
+    return builder.toBytes();
+  }
+
+  /// Build direct packet with raw payload and optional override of msgIdHash
+  Uint8List _buildDirectPacketRaw({
+    required MeshMessageType type,
+    required Uint8List payload,
+    required String targetFriendCode,
+    int ttl = DEFAULT_TTL,
+    int? overrideMsgIdHash,
+  }) {
+    final messageId = const Uuid().v4();
+
+    final msgIdHash = overrideMsgIdHash ?? _hashTo2Bytes(messageId);
+    final senderIdHash = _hashTo2Bytes(_peerId!);
+    final targetIdHash =
+        int.tryParse(targetFriendCode.toUpperCase(), radix: 16) ?? 0;
+    final timestampSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+    final builder = BytesBuilder();
+    builder.addByte(type.value); // 1 byte
+    builder.addByte(ttl); // 1 byte
+    builder.addByte((msgIdHash >> 8) & 0xFF);
+    builder.addByte(msgIdHash & 0xFF);
+    builder.addByte((senderIdHash >> 8) & 0xFF);
+    builder.addByte(senderIdHash & 0xFF);
+    builder.addByte((targetIdHash >> 8) & 0xFF);
+    builder.addByte(targetIdHash & 0xFF);
+
+    final tsBytes = Uint8List(4);
+    ByteData.view(tsBytes.buffer).setUint32(0, timestampSecs, Endian.big);
+    builder.add(tsBytes);
+
+    builder.add(payload);
+
+    _processedMessageIds[messageId] = DateTime.now();
+    _processedMessageIds['h:$msgIdHash:$senderIdHash:local'] = DateTime.now();
 
     return builder.toBytes();
   }
@@ -1152,12 +1361,63 @@ class BleMeshService extends ChangeNotifier {
     // Include friend code in announcement: "nickname|friendcode"
     final friendCode = _generateFriendCode(_peerId!);
     final content = '$_nickname|$friendCode';
+    // If content exceeds single-packet payload, send segmented announcement
+    final contentBytes = utf8.encode(content);
+    if (contentBytes.length > MAX_MESSAGE_LENGTH) {
+      await _sendSegmentedAnnounce(contentBytes);
+    } else {
+      final packet = _buildPacket(
+        type: MeshMessageType.announce,
+        content: content,
+      );
+      await _broadcast(packet);
+    }
+  }
 
-    final packet = _buildPacket(
-      type: MeshMessageType.announce,
-      content: content,
+  /// Apply announcement content to peer state and emit discovery events
+  void _applyAnnouncementContent(String senderId, String content) {
+    // Parse announcement: "nickname|friendcode"
+    String nickname = content;
+    String? friendCode;
+
+    if (content.contains('|')) {
+      final parts = content.split('|');
+      nickname = parts[0];
+      if (parts.length > 1) {
+        friendCode = parts[1];
+      }
+    }
+
+    // Update peer info
+    final peer = peers[senderId];
+    if (peer != null) {
+      peer.nickname = nickname;
+      if (friendCode != null) {
+        // Store friend code for matching
+        _peerFriendCodes[senderId] = friendCode;
+      }
+    }
+
+    debugPrint(
+      'Discovered peer: $nickname ($friendCode) - ${peers.length} total peers',
     );
-    await _broadcast(packet);
+
+    // Emit peer discovery with friend code info
+    if (friendCode != null) {
+      final fc = friendCode;
+      _friendCodeDiscoveryController.add(MapEntry(senderId, fc));
+
+      // If we have a pending friend request to this person, they're now reachable
+      if (hasPendingFriendRequest(fc)) {
+        debugPrint(
+          'Friend $fc discovered; sending one immediate request and canceling retries',
+        );
+        Future(() => _sendFriendRequestInternal(fc));
+        cancelPendingFriendRequest(fc);
+      }
+    }
+
+    notifyListeners();
   }
 
   /// Broadcast a friend request to a specific user
@@ -1177,6 +1437,32 @@ class BleMeshService extends ChangeNotifier {
     debugPrint(
       'Queued friend request to $targetFriendCode for ${FRIEND_REQUEST_RETRY_COUNT} retries',
     );
+  }
+
+  /// Send a long announcement by segmenting across multiple packets
+  Future<void> _sendSegmentedAnnounce(List<int> textBytes) async {
+    final msgUuid = const Uuid().v4();
+    final msgIdHash = _hashTo2Bytes(msgUuid);
+    final chunkSize = MAX_MESSAGE_LENGTH - SEGMENT_HEADER_LENGTH;
+    final total = (textBytes.length / chunkSize).ceil().clamp(1, 255);
+
+    for (int i = 0; i < total; i++) {
+      final start = i * chunkSize;
+      final end = start + chunkSize;
+      final chunk = textBytes.sublist(
+        start,
+        end > textBytes.length ? textBytes.length : end,
+      );
+      final payload = Uint8List.fromList([i, total, ...chunk]);
+      final packet = _buildPacketRaw(
+        type: MeshMessageType.announce,
+        payload: payload,
+        overrideMsgIdHash: msgIdHash,
+      );
+      await _broadcast(packet);
+      // Small jitter between segments to avoid collisions
+      await Future.delayed(Duration(milliseconds: 50 + _random.nextInt(50)));
+    }
   }
 
   /// Internal method to send a friend request packet
@@ -1234,7 +1520,7 @@ class BleMeshService extends ChangeNotifier {
     // Timestamp as 4-byte seconds (good until year 2106)
     final timestampSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
-    // Truncate content if needed
+    // Legacy path: used for announce; for messages we use raw builder with segment header
     var contentBytes = utf8.encode(content);
     if (contentBytes.length > MAX_MESSAGE_LENGTH) {
       contentBytes = contentBytes.sublist(0, MAX_MESSAGE_LENGTH);
@@ -1271,8 +1557,64 @@ class BleMeshService extends ChangeNotifier {
 
     // Mark as processed using full messageId for local dedup
     _processedMessageIds[messageId] = DateTime.now();
-    // Also mark the hash for incoming packet dedup
-    _processedMessageIds['h:$msgIdHash'] = DateTime.now();
+    // Also mark composite hash for incoming packet dedup (msgIdHash + senderIdHash)
+    _processedMessageIds['h:$msgIdHash:$senderIdHash:local'] = DateTime.now();
+
+    return builder.toBytes();
+  }
+
+  /// Build packet with raw payload and optional override of msgIdHash
+  Uint8List _buildPacketRaw({
+    required MeshMessageType type,
+    required Uint8List payload,
+    int ttl = DEFAULT_TTL,
+    double? latitude,
+    double? longitude,
+    int? overrideMsgIdHash,
+  }) {
+    final messageId = const Uuid().v4();
+
+    // Hash the UUID to 2 bytes for compactness
+    final msgIdHash = overrideMsgIdHash ?? _hashTo2Bytes(messageId);
+
+    // Hash sender ID to 2 bytes
+    final senderIdHash = _hashTo2Bytes(_peerId!);
+
+    // Timestamp as 4-byte seconds
+    final timestampSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+    final builder = BytesBuilder();
+    builder.addByte(type.value); // 1 byte
+    builder.addByte(ttl); // 1 byte
+    builder.addByte((msgIdHash >> 8) & 0xFF); // 1 byte (msg ID high)
+    builder.addByte(msgIdHash & 0xFF); // 1 byte (msg ID low)
+    builder.addByte((senderIdHash >> 8) & 0xFF); // 1 byte (sender high)
+    builder.addByte(senderIdHash & 0xFF); // 1 byte (sender low)
+
+    // 4-byte timestamp
+    final tsBytes = Uint8List(4);
+    ByteData.view(tsBytes.buffer).setUint32(0, timestampSecs, Endian.big);
+    builder.add(tsBytes); // 4 bytes
+
+    // 4-byte latitude (float32) - NaN if not available
+    final latBytes = Uint8List(4);
+    ByteData.view(
+      latBytes.buffer,
+    ).setFloat32(0, latitude ?? double.nan, Endian.big);
+    builder.add(latBytes); // 4 bytes
+
+    // 4-byte longitude (float32) - NaN if not available
+    final lonBytes = Uint8List(4);
+    ByteData.view(
+      lonBytes.buffer,
+    ).setFloat32(0, longitude ?? double.nan, Endian.big);
+    builder.add(lonBytes); // 4 bytes
+
+    builder.add(payload);
+
+    // Mark as processed
+    _processedMessageIds[messageId] = DateTime.now();
+    _processedMessageIds['h:$msgIdHash:$senderIdHash:local'] = DateTime.now();
 
     return builder.toBytes();
   }
@@ -1286,11 +1628,84 @@ class BleMeshService extends ChangeNotifier {
     return hash;
   }
 
+  /// Send a long message by segmenting across multiple packets
+  Future<void> _sendSegmentedMessage(
+    List<int> textBytes, {
+    double? latitude,
+    double? longitude,
+  }) async {
+    final msgUuid = const Uuid().v4();
+    final msgIdHash = _hashTo2Bytes(msgUuid);
+    final chunkSize = MAX_MESSAGE_LENGTH - SEGMENT_HEADER_LENGTH;
+    final total = (textBytes.length / chunkSize).ceil().clamp(1, 255);
+
+    for (int i = 0; i < total; i++) {
+      final start = i * chunkSize;
+      final end = start + chunkSize;
+      final chunk = textBytes.sublist(
+        start,
+        end > textBytes.length ? textBytes.length : end,
+      );
+      final payload = Uint8List.fromList([i, total, ...chunk]);
+      final packet = _buildPacketRaw(
+        type: MeshMessageType.message,
+        payload: payload,
+        latitude: latitude,
+        longitude: longitude,
+        overrideMsgIdHash: msgIdHash,
+      );
+      await _broadcast(packet);
+      totalMessagesSent++;
+      // Small jitter between segments to avoid collisions
+      await Future.delayed(Duration(milliseconds: 50 + _random.nextInt(50)));
+    }
+  }
+
+  /// Send a long direct message by segmenting across multiple packets
+  Future<void> _sendSegmentedDirectMessage(
+    List<int> textBytes, {
+    required String targetFriendCode,
+  }) async {
+    final msgUuid = const Uuid().v4();
+    final msgIdHash = _hashTo2Bytes(msgUuid);
+    final chunkSize = 17 - SEGMENT_HEADER_LENGTH;
+    final total = (textBytes.length / chunkSize).ceil().clamp(1, 255);
+
+    for (int i = 0; i < total; i++) {
+      final start = i * chunkSize;
+      final end = start + chunkSize;
+      final chunk = textBytes.sublist(
+        start,
+        end > textBytes.length ? textBytes.length : end,
+      );
+      final payload = Uint8List.fromList([i, total, ...chunk]);
+      final packet = _buildDirectPacketRaw(
+        type: MeshMessageType.direct,
+        payload: payload,
+        targetFriendCode: targetFriendCode,
+        overrideMsgIdHash: msgIdHash,
+      );
+      await _broadcast(packet);
+      totalMessagesSent++;
+      await Future.delayed(Duration(milliseconds: 50 + _random.nextInt(50)));
+    }
+  }
+
   /// Broadcast a packet via BLE advertising with anti-collision
   ///
   /// Uses short broadcast windows and randomized timing to prevent
   /// two devices from consistently overlapping
   Future<bool> _broadcast(Uint8List packet) async {
+    // Enqueue the packet and process sequentially
+    final item = _QueuedPacket(packet);
+    _sendQueue.add(item);
+    // Kick off processing (no-op if already running)
+    _processSendQueue();
+    return item.completer.future;
+  }
+
+  /// Single attempt to broadcast a packet
+  Future<bool> _attemptBroadcast(Uint8List packet) async {
     // Skip if already broadcasting (prevents race conditions)
     if (_advertisingBusy) {
       debugPrint("Skipping broadcast - already busy");
@@ -1307,8 +1722,8 @@ class BleMeshService extends ChangeNotifier {
         } catch (e) {
           debugPrint("Error stopping previous broadcast: $e");
         }
-        // Wait for peripheral to fully stop
-        await Future.delayed(const Duration(milliseconds: 150));
+        // Longer wait for peripheral to fully stop (fixes error 18)
+        await Future.delayed(const Duration(milliseconds: 250));
       }
 
       // Add random pre-broadcast jitter (0-200ms) to desync from other devices
@@ -1340,11 +1755,58 @@ class BleMeshService extends ChangeNotifier {
       return true;
     } catch (e) {
       _isAdvertising = false;
+
+      // Check for error code 18 specifically - allow retry
+      final errorStr = e.toString();
+      if (errorStr.contains('18')) {
+        debugPrint('BLE Error 18 (internal error) - will retry');
+        return false;
+      }
+
       _errorController.add("Broadcast failed: $e");
       return false;
     } finally {
       _advertisingBusy = false;
     }
+  }
+
+  /// Process the outgoing send queue sequentially with retry/backoff
+  Future<void> _processSendQueue() async {
+    if (_isProcessingSendQueue) return;
+    _isProcessingSendQueue = true;
+
+    try {
+      while (_sendQueue.isNotEmpty) {
+        final item = _sendQueue.first;
+        final success = await _broadcastWithRetry(item.packet);
+        if (!item.completer.isCompleted) {
+          item.completer.complete(success);
+        }
+        _sendQueue.removeAt(0);
+        // Small spacing to allow adapter to settle
+        await Future.delayed(const Duration(milliseconds: 50));
+      }
+    } finally {
+      _isProcessingSendQueue = false;
+    }
+  }
+
+  /// Attempt broadcast with limited retries and backoff
+  Future<bool> _broadcastWithRetry(Uint8List packet) async {
+    const maxRetries = 3;
+    for (int attempt = 0; attempt < maxRetries; attempt++) {
+      final success = await _attemptBroadcast(packet);
+      if (success) return true;
+
+      if (attempt < maxRetries - 1) {
+        final delay = 200 * (1 << attempt); // 200ms, 400ms
+        debugPrint('Broadcast retry ${attempt + 1}/$maxRetries in ${delay}ms');
+        await Future.delayed(Duration(milliseconds: delay));
+      }
+    }
+
+    _errorController.add("Broadcast failed after $maxRetries attempts");
+    return false;
   }
 
   // =========================================================================
@@ -1382,11 +1844,31 @@ class BleMeshService extends ChangeNotifier {
         _random.nextInt(MAX_ANNOUNCE_INTERVAL_MS - MIN_ANNOUNCE_INTERVAL_MS);
 
     _announcementTimer?.cancel();
-    _announcementTimer = Timer(Duration(milliseconds: intervalMs), () async {
-      await announcePresence();
-      // Schedule next one
-      _scheduleNextAnnouncement();
-    });
+    _announcementTimer = Timer(
+      Duration(milliseconds: intervalMs),
+      _onAnnouncementTick,
+    );
+  }
+
+  /// Coalescing announcement tick: if send path is busy, defer one pending announce
+  Future<void> _onAnnouncementTick() async {
+    // If advertising or queued sends are in progress, defer announcement
+    final sendBusy = _advertisingBusy || _sendQueue.isNotEmpty;
+    if (sendBusy) {
+      // Retry soon with a short randomized delay (coalescing)
+      final shortDelayMs = 800 + _random.nextInt(600); // 0.8s–1.4s
+      _announcementTimer?.cancel();
+      _announcementTimer = Timer(
+        Duration(milliseconds: shortDelayMs),
+        _onAnnouncementTick,
+      );
+      return;
+    }
+
+    // Announce now
+    await announcePresence();
+    // Schedule the next regular interval
+    _scheduleNextAnnouncement();
   }
 
   /// Process pending friend requests (retry mechanism)
@@ -1466,6 +1948,11 @@ class BleMeshService extends ChangeNotifier {
       }
     }
 
+    // Cleanup expired reassembly buffers
+    _reassemblyBuffers.removeWhere((_, buf) {
+      return now.difference(buf.createdAt) > REASSEMBLY_EXPIRY;
+    });
+
     if (stalePeers.isNotEmpty || messages.isEmpty) {
       notifyListeners();
     }
@@ -1496,15 +1983,11 @@ class BleMeshService extends ChangeNotifier {
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
   }
 
-  Uint8List _hexToBytes(String hex) {
-    var h = hex;
-    if (h.length % 2 != 0) h = '0$h';
-    final bytes = Uint8List(h.length ~/ 2);
-    for (int i = 0; i < h.length; i += 2) {
-      bytes[i ~/ 2] = int.parse(h.substring(i, i + 2), radix: 16);
-    }
-    return bytes;
-  }
+  // Removed unused _hexToBytes helper
+
+  // =========================================================================
+  // Fragmentation helpers
+  // =========================================================================
 
   String _permissionLabel(Permission permission) {
     switch (permission) {
@@ -1573,5 +2056,42 @@ class BleMeshService extends ChangeNotifier {
     _rawPacketController.close();
     _statusController.close();
     _errorController.close();
+
+    // Call super to satisfy ChangeNotifier's mustCallSuper contract
+    super.dispose();
+  }
+}
+
+/// Internal buffer for assembling segmented message content
+class _ReassemblyBuffer {
+  final int totalSegments;
+  final DateTime createdAt;
+  DateTime timestamp;
+  final double? latitude;
+  final double? longitude;
+  final List<Uint8List?> segments;
+
+  _ReassemblyBuffer({
+    required this.totalSegments,
+    required this.createdAt,
+    required this.timestamp,
+    this.latitude,
+    this.longitude,
+  }) : segments = List<Uint8List?>.filled(totalSegments, null);
+
+  void storeSegment(int index, Uint8List data) {
+    if (index >= 0 && index < segments.length) {
+      segments[index] = data;
+    }
+  }
+
+  bool get isComplete => segments.every((s) => s != null);
+
+  Uint8List concat() {
+    final builder = BytesBuilder();
+    for (final s in segments) {
+      if (s != null) builder.add(s);
+    }
+    return builder.toBytes();
   }
 }

@@ -29,6 +29,7 @@ class FriendService extends ChangeNotifier {
   static const String _usernameKey = 'mesh_username';
   static const String _friendsListKey = 'mesh_friends_list';
   static const String _messagesKeyPrefix = 'mesh_messages_';
+  static const String _friendPeerMapKey = 'mesh_friend_peer_map';
 
   // State
   String? _myFriendCode;
@@ -38,12 +39,20 @@ class FriendService extends ChangeNotifier {
 
   final Map<String, Friend> _friends = {};
   final Map<String, List<DirectMessage>> _chatHistory = {};
+  final Map<String, List<DirectMessage>> _outbox = {};
+  // Persisted mapping of friendCode -> last known peerId (from announcements)
+  final Map<String, String> _friendPeerMap = {};
+  // Presence ACK cooldown tracking per friend
+  final Map<String, DateTime> _lastPresenceAck = {};
+  // Global cooldown for offline nudge from Friends page
+  DateTime? _lastOfflineNudge;
 
   // Subscriptions
   StreamSubscription? _friendCodeDiscoverySubscription;
   StreamSubscription? _friendRequestSubscription;
   StreamSubscription? _peerDiscoverySubscription;
   Timer? _staleCheckTimer;
+  Timer? _presenceProbeTimer;
 
   // Getters
   String? get myFriendCode => _myFriendCode;
@@ -94,12 +103,22 @@ class FriendService extends ChangeNotifier {
     // Load chat histories
     await _loadAllChatHistories(prefs);
 
+    // Load persisted friend-peer mappings
+    await _loadFriendPeerMap(prefs);
+
     // Setup BLE mesh listeners for friend detection and auto-add
     _setupMeshListeners();
 
     // Periodic stale status check (every 10 seconds)
     _staleCheckTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       checkStaleStatuses();
+    });
+
+    // Presence probe: every 30s, announce and reconcile friend ↔ peer mapping
+    _presenceProbeTimer = Timer.periodic(const Duration(seconds: 30), (
+      _,
+    ) async {
+      await _presenceProbe();
     });
 
     _isInitialized = true;
@@ -122,6 +141,10 @@ class FriendService extends ChangeNotifier {
 
           debugPrint('Friend code discovered: $friendCode from peer $peerId');
 
+          // Persist mapping for post-restart online detection
+          _friendPeerMap[friendCode.toUpperCase()] = peerId;
+          _saveFriendPeerMap();
+
           // Check if this friend code matches any of our friends
           if (isFriend(friendCode)) {
             debugPrint('Friend $friendCode is online!');
@@ -130,6 +153,9 @@ class FriendService extends ChangeNotifier {
               isOnline: true,
               detectedNickname: meshService.peers[peerId]?.nickname,
             );
+
+            // Flush any queued messages for this friend (battery-friendly: event-driven)
+            _flushOutbox(friendCode);
           }
         });
 
@@ -147,6 +173,16 @@ class FriendService extends ChangeNotifier {
       if (!isFriend(friendCode) && friendCode != _myFriendCode) {
         debugPrint('Auto-adding friend from request: $friendCode ($nickname)');
         await addFriend(friendCode, nickname: nickname, isAutoAdd: true);
+
+        // Reciprocal friend request so the requester sees us online immediately
+        try {
+          await BleMeshService.instance.broadcastFriendRequest(friendCode);
+        } catch (_) {}
+
+        // Announce presence right away to propagate nickname + code mapping
+        try {
+          await BleMeshService.instance.announcePresence();
+        } catch (_) {}
       } else if (isFriend(friendCode)) {
         // Already a friend, just update their status
         updateFriendOnlineStatus(
@@ -160,14 +196,29 @@ class FriendService extends ChangeNotifier {
     // Also listen to general peer discovery for any friends
     _peerDiscoverySubscription?.cancel();
     _peerDiscoverySubscription = meshService.peerDiscoveryStream.listen((peer) {
-      // Check if we know this peer's friend code
-      final friendCode = meshService.getFriendCodeForPeer(peer.id);
-      if (friendCode != null && isFriend(friendCode)) {
+      // First try mesh service's in-memory mapping
+      final friendCodeFromMesh = meshService.getFriendCodeForPeer(peer.id);
+      if (friendCodeFromMesh != null && isFriend(friendCodeFromMesh)) {
         updateFriendOnlineStatus(
-          friendCode,
+          friendCodeFromMesh,
           isOnline: true,
           detectedNickname: peer.nickname,
         );
+        _flushOutbox(friendCodeFromMesh);
+        return;
+      }
+
+      // Fallback: use persisted mapping friendCode -> peerId
+      for (final entry in _friendPeerMap.entries) {
+        if (entry.value == peer.id && isFriend(entry.key)) {
+          updateFriendOnlineStatus(
+            entry.key,
+            isOnline: true,
+            detectedNickname: peer.nickname,
+          );
+          _flushOutbox(entry.key);
+          break;
+        }
       }
     });
   }
@@ -275,6 +326,8 @@ class FriendService extends ChangeNotifier {
         debugPrint('Broadcasting friend request to $normalizedCode');
         await BleMeshService.instance.broadcastFriendRequest(normalizedCode);
         debugPrint('Friend request queued for $normalizedCode');
+        // Announce presence to help the other side map us promptly
+        await BleMeshService.instance.announcePresence();
       } catch (e) {
         debugPrint('Failed to broadcast friend request: $e');
       }
@@ -344,8 +397,31 @@ class FriendService extends ChangeNotifier {
         );
         _friendUpdateController.add(friend);
         notifyListeners();
+
+        // On transition to ONLINE, send a lightweight presence-ACK so both sides
+        // refresh online state and nicknames similar to first-time add.
+        if (isOnline) {
+          final now = DateTime.now();
+          final lastAck = _lastPresenceAck[friendCode.toUpperCase()];
+          // Throttle to max once per 60s per friend
+          if (lastAck == null ||
+              now.difference(lastAck) > const Duration(seconds: 60)) {
+            _lastPresenceAck[friendCode.toUpperCase()] = now;
+            // Fire-and-forget to avoid awaiting in a sync method
+            _sendPresenceAck(friendCode.toUpperCase());
+          }
+        }
       }
     }
+  }
+
+  // Fire-and-forget presence ACK to mirror first-time add behavior
+  Future<void> _sendPresenceAck(String friendCode) async {
+    try {
+      await BleMeshService.instance.broadcastFriendRequest(friendCode);
+      // Also announce presence to propagate our username mapping
+      await BleMeshService.instance.announcePresence();
+    } catch (_) {}
   }
 
   /// Mark all friends as offline (called on scan stop/error)
@@ -419,6 +495,81 @@ class FriendService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Send a message to a friend with offline queueing and low-power flushing
+  Future<void> sendMessageToFriend(String friendCode, String text) async {
+    // Ensure service is initialized even after cold app restart
+    await _ensureInitialized();
+
+    final code = friendCode.toUpperCase();
+    // Lazily derive my friend code if missing
+    final myCode =
+        _myFriendCode ??
+        (BleMeshService.instance.peerId != null
+            ? generateFriendCode(BleMeshService.instance.peerId!)
+            : '0000');
+    final message = DirectMessage(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      senderId: myCode,
+      receiverId: code,
+      content: text,
+      timestamp: DateTime.now(),
+      isMe: true,
+    );
+
+    // Persist to chat immediately
+    await addSentMessage(message);
+
+    // If friend is online, send now; otherwise queue for when they appear
+    final friend = _friends[code];
+    final reachable = (friend?.isOnline ?? false);
+
+    if (reachable) {
+      try {
+        await BleMeshService.instance.sendDirectMessage(
+          text,
+          targetFriendCode: code,
+        );
+      } catch (e) {
+        // If send fails (e.g., currently advertising busy), queue once
+        _queueOutbox(code, message);
+      }
+    } else {
+      _queueOutbox(code, message);
+    }
+  }
+
+  void _queueOutbox(String friendCode, DirectMessage message) {
+    final list = _outbox.putIfAbsent(friendCode, () => []);
+    // Avoid unbounded growth: keep only last 20 queued per friend
+    if (list.length >= 20) list.removeAt(0);
+    list.add(message);
+  }
+
+  Future<void> _flushOutbox(String friendCode) async {
+    final code = friendCode.toUpperCase();
+    final list = _outbox[code];
+    if (list == null || list.isEmpty) return;
+
+    // Send sequentially with small gaps to avoid BLE contention
+    final toSend = List<DirectMessage>.from(list);
+    _outbox[code] = [];
+
+    for (final msg in toSend) {
+      try {
+        await BleMeshService.instance.sendDirectMessage(
+          msg.content,
+          targetFriendCode: code,
+        );
+        // Optional: could update delivery status here if ACK added later
+        await Future.delayed(const Duration(milliseconds: 120));
+      } catch (e) {
+        // If failed, requeue remaining and break to save power
+        _queueOutbox(code, msg);
+        break;
+      }
+    }
+  }
+
   /// Mark messages as read
   Future<void> markAsRead(String friendCode) async {
     final code = friendCode.toUpperCase();
@@ -474,6 +625,84 @@ class FriendService extends ChangeNotifier {
     await prefs.setString(_friendsListKey, json.encode(jsonList));
   }
 
+  /// Periodic presence probe to help peer discovery and online reconciliation
+  Future<void> _presenceProbe() async {
+    final meshService = BleMeshService.instance;
+
+    // Announce presence to prompt mapping on other devices
+    try {
+      await meshService.announcePresence();
+    } catch (_) {}
+
+    // Reconcile friend online status using persisted friend→peer map
+    for (final entry in _friendPeerMap.entries) {
+      final friendCode = entry.key;
+      final peerId = entry.value;
+      final peer = meshService.peers[peerId];
+      if (peer != null && peer.isOnline && isFriend(friendCode)) {
+        updateFriendOnlineStatus(
+          friendCode,
+          isOnline: true,
+          detectedNickname: peer.nickname,
+        );
+        _flushOutbox(friendCode);
+      }
+    }
+  }
+
+  /// Proactively nudge offline friends by broadcasting a friend request
+  /// to each offline friend, then announcing our presence once. Throttled
+  /// to avoid spamming if the user opens the Friends page repeatedly.
+  Future<void> nudgeOfflineFriends() async {
+    // Throttle to once every 30 seconds
+    final now = DateTime.now();
+    if (_lastOfflineNudge != null &&
+        now.difference(_lastOfflineNudge!) < const Duration(seconds: 30)) {
+      return;
+    }
+
+    final offline = _friends.values
+        .where((f) => !f.isOnline)
+        .map((f) => f.id.toUpperCase())
+        .toList();
+
+    if (offline.isEmpty) return;
+    _lastOfflineNudge = now;
+
+    for (final code in offline) {
+      try {
+        await BleMeshService.instance.broadcastFriendRequest(code);
+        await Future.delayed(const Duration(milliseconds: 120));
+      } catch (_) {}
+    }
+
+    try {
+      await BleMeshService.instance.announcePresence();
+    } catch (_) {}
+  }
+
+  Future<void> _loadFriendPeerMap(SharedPreferences prefs) async {
+    final jsonStr = prefs.getString(_friendPeerMapKey);
+    if (jsonStr != null) {
+      try {
+        final Map<String, dynamic> map = json.decode(jsonStr);
+        _friendPeerMap.clear();
+        map.forEach((k, v) {
+          if (k is String && v is String) {
+            _friendPeerMap[k.toUpperCase()] = v;
+          }
+        });
+      } catch (e) {
+        debugPrint('Error loading friend-peer map: $e');
+      }
+    }
+  }
+
+  Future<void> _saveFriendPeerMap() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_friendPeerMapKey, json.encode(_friendPeerMap));
+  }
+
   Future<void> _loadAllChatHistories(SharedPreferences prefs) async {
     for (final friendCode in _friends.keys) {
       await _loadChatHistory(prefs, friendCode);
@@ -501,9 +730,9 @@ class FriendService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final messages = _chatHistory[friendCode] ?? [];
 
-    // Only keep last 100 messages per friend
-    final toSave = messages.length > 100
-        ? messages.sublist(messages.length - 100)
+    // Keep a longer history for persistence (last 1000 messages)
+    final toSave = messages.length > 1000
+        ? messages.sublist(messages.length - 1000)
         : messages;
 
     final jsonList = toSave.map((m) => m.toJson()).toList();
@@ -523,6 +752,15 @@ class FriendService extends ChangeNotifier {
     return regex.hasMatch(code);
   }
 
+  /// Ensure service is initialized; useful after app restart if UI didn't call init
+  Future<void> _ensureInitialized() async {
+    if (_isInitialized) return;
+    final meshPeerId = BleMeshService.instance.peerId;
+    if (meshPeerId != null) {
+      await init(meshPeerId);
+    }
+  }
+
   /// Clean up resources
   @override
   void dispose() {
@@ -530,6 +768,7 @@ class FriendService extends ChangeNotifier {
     _friendRequestSubscription?.cancel();
     _peerDiscoverySubscription?.cancel();
     _staleCheckTimer?.cancel();
+    _presenceProbeTimer?.cancel();
     _friendUpdateController.close();
     _messageController.close();
     _friendCodeController.close();

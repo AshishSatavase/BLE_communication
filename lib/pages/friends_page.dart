@@ -83,6 +83,10 @@ class _FriendsPageState extends State<FriendsPage> {
 
     if (mounted) {
       setState(() => _isInitializing = false);
+      // After the page is rendered, proactively nudge offline friends
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _friendService.nudgeOfflineFriends();
+      });
     }
   }
 
@@ -330,7 +334,8 @@ class _FriendsPageState extends State<FriendsPage> {
                                 fontSize: 16,
                                 fontWeight: FontWeight.w600,
                               ),
-                              overflow: TextOverflow.ellipsis,
+                              softWrap: true,
+                              maxLines: 2,
                             ),
                           ),
                           if (friend.unreadCount > 0)
